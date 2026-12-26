@@ -1,0 +1,17 @@
+.venv/
+__pycache__/
+*.pyc
+*.log
+*.exe
+*.dll
+*.gguf
+.env*
+runtime/
+projects/
+build/
+dist/
+model-settings.json
+smoke*.txt
+engine-test.txt
+work_multi/
+Backups/
