@@ -1,8 +1,9 @@
 # -*- mode: python ; coding: utf-8 -*-
-from PyInstaller.utils.hooks import collect_all
+from PyInstaller.utils.hooks import collect_all, collect_data_files
 from PyInstaller.utils.hooks import copy_metadata
 
 datas = [('assets/Meccoi.ico','assets')]
+datas += collect_data_files('tkinterdnd2',includes=['tkdnd/win-x64/*'])
 binaries = []
 hiddenimports = ['fsspec.implementations.local']
 datas += copy_metadata('fsspec')

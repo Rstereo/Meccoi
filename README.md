@@ -6,9 +6,17 @@ Windows 离线 AI 游戏汉化工具，支持 Ren’Py、Unity 和 RPG Maker MV 
 
 [下载 Windows x64 免安装版](https://github.com/Rstereo/Meccoi/releases/latest) · [使用说明](GUIDE.md)
 
+![Meccoi 主界面，使用示例项目展示翻译和补丁功能](assets/screenshot.png)
+
 1. 解压 Windows-x64.zip，运行 Meccoi.exe。
 2. 选择本地 GGUF 模型，或阅读模型许可后运行 Download-Model.cmd 下载默认模型（约 1.13 GB）。
 3. 选择游戏副本，试译并检查效果后安装补丁。请提前备份存档。
+
+## 分享汉化补丁
+
+翻译完成或暂停后，点击 **导出补丁** 保存 ZIP。内含译文数据、安装说明和指向本仓库的 HTML 网页。
+
+收到补丁后，选择同版本游戏和相同原文语言，点击 **导入补丁** 选择原 ZIP，再点击 **安装补丁**。无需模型，已有译文会保留。请只分享有权分发的内容，详细步骤见[补丁说明](GUIDE.md#分享汉化补丁)。
 
 ## 引擎支持
 
