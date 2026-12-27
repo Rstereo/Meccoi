@@ -18,7 +18,8 @@ def replace(path,b):
 
 class DataProject(Project):
     # Static patches are installed only after the user explicitly requests them.
-    def __init__(self,kind,base,notify):
+    def __init__(self,kind,base,notify,lang='auto'):
+        self.lang=lang
         self.engine=kind;self.unity=kind.startswith('Unity')
         self.game=base.resolve()
         folder=base.parent.name if base.name=='www' or self.unity else base.name
@@ -45,7 +46,7 @@ class DataProject(Project):
                 raw=src.read_bytes()
                 found={}
                 def put(s):
-                    if formats.visible(s) and core.TAG.sub('',s).strip():found[s]=None
+                    if formats.visible(s,getattr(put,'hint',self.lang)) and core.TAG.sub('',s).strip():found[s]=None
                     return s
                 def mark(s,role):
                     if role and (role=='dialogue' or s not in self.roles):self.roles[s]=role
@@ -69,7 +70,7 @@ class DataProject(Project):
     def process(self,rel,b,put,emit):
         if self.unity:
             import unitydata
-            return unitydata.handle(Path(rel),b,put,emit)
+            return unitydata.handle(Path(rel),b,put,emit,self.lang)
         return formats.rpg_bytes(b,Path(rel).stem,put)
     def manifest(self):
         return read(self.state) if self.state.exists() else {}
@@ -151,12 +152,14 @@ class DataProject(Project):
             if sha(p.read_bytes())!=meta['before']:raise ValueError('还原失败：'+rel)
         self.state.unlink()
 
-def open_game(path,notify=lambda s:None):
+def open_game(path,notify=lambda s:None,language='自动'):
+    lang=formats.LANGUAGES[language]
     kind,g=formats.detect(path)
     notify(kind+'  ·  正在提取文本')
     if kind=='Ren’Py':
-        roles={};base,q,err=reader.scan(g,notify,roles)
+        roles={};base,q,err=reader.scan(g,notify,roles,lang)
         obj=Project(base,q,err,roles);obj.engine=kind;obj.errors=err
-    else:obj=DataProject(kind,g,notify)
+    else:obj=DataProject(kind,g,notify,lang)
+    obj.language=language
     if not obj.q and not obj.installed():raise ValueError(kind+' 已识别，未找到可翻译文本。'+(' 首条提示：'+obj.errors[0] if obj.errors else '请检查语言包或资源格式。'))
     return obj

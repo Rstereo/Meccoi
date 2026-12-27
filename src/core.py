@@ -1,3 +1,5 @@
+import ctypes,threading
+from contextlib import contextmanager
 import os,sys,re,shutil,json,time,hashlib,subprocess,tempfile
 from pathlib import Path
 ROOT=Path(sys.executable).parent if getattr(sys,'frozen',False) else Path(__file__).resolve().parents[1]
@@ -39,6 +41,49 @@ def save_model(model):
  model=validate_model(model)
  atom(CONFIG,{'model':str(model) if model!=DEFAULT_MODEL else ''})
  return model
+_worker=threading.local()
+
+@contextmanager
+def translating(stop,update):
+ # Keep the system awake on this worker thread, without keeping the display on.
+ _worker.stop=stop
+ power=None
+ try:
+  if os.name=='nt':
+   power=ctypes.windll.kernel32.SetThreadExecutionState
+   if not power(0x80000001):update('系统未允许阻止自动睡眠',None)
+  yield
+ finally:
+  _worker.stop=None
+  if power:power(0x80000000)
+
+def awake_time():
+ if os.name=='nt':
+  ticks=ctypes.c_ulonglong()
+  if ctypes.windll.kernel32.QueryUnbiasedInterruptTime(ctypes.byref(ticks)):
+   return ticks.value/10000000
+ return time.monotonic()
+
+class Paused(Exception):pass
+
+def execute_model(cmd,timeout):
+ stop=getattr(_worker,'stop',None)
+ deadline=awake_time()+timeout
+ with subprocess.Popen(cmd,cwd=BIN,stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.PIPE,
+                       creationflags=subprocess.CREATE_NO_WINDOW|subprocess.BELOW_NORMAL_PRIORITY_CLASS) as proc:
+  try:
+   while True:
+    if stop and stop.is_set():raise Paused()
+    try:
+     stdout,stderr=proc.communicate(timeout=2)
+     return subprocess.CompletedProcess(cmd,proc.returncode,stdout,stderr)
+    except subprocess.TimeoutExpired:
+     if awake_time()>=deadline:raise
+  except BaseException:
+   proc.kill()
+   proc.communicate()
+   raise
+
 def infer(batch,style,prev='',terms='',model=DEFAULT_MODEL):
  model=validate_model(model)
  external=model!=DEFAULT_MODEL
@@ -56,7 +101,7 @@ def infer(batch,style,prev='',terms='',model=DEFAULT_MODEL):
   if external:template=prompt
   fn=Path(td)/'prompt.txt';fn.write_text(template,encoding='utf8')
   cmd=[str(BIN/'llama-completion.exe'),'-m',str(model),'-c','3072','-t','2','-tb','3','--no-warmup','--no-display-prompt',*(['-cnv','-st','--jinja'] if external else ['-no-cnv']),'--simple-io','--color','off','--seed','42','--temp','0.15','--repeat-penalty','1.06','-n',str(min(1250,max(80,len(text)+45))),'-f',os.path.relpath(fn,BIN)]
-  r=subprocess.run(cmd,cwd=BIN,stdin=subprocess.DEVNULL,capture_output=True,timeout=400,creationflags=subprocess.CREATE_NO_WINDOW|subprocess.BELOW_NORMAL_PRIORITY_CLASS)
+  r=execute_model(cmd,max(400,min(1200,len(text)*1.5)))
   if r.returncode:
    (ROOT/'inference.log').write_bytes(r.stderr)
    raise RuntimeError('模型加载或推理失败，请查看 inference.log')
@@ -119,6 +164,14 @@ UI_STYLES={
  'choice':'游戏选项，译成简短的中文动作短语，省略语气词和句号。',
  'menu':'游戏菜单，使用简洁的中文界面用语，省略语气词和句号。'
 }
+PHASES=('菜单与界面','开场与教程','其他文本')
+def phase(path,role=''):
+ stem=Path(path).stem.lower()
+ if stem in ('changelog','credits','gallery','bonus_scenes','profiles'):return 2
+ if role=='menu' or re.fullmatch(r'(?:screens?|gui|ui|inventory|navigation|main_?menu|menus?|options|settings|preferences|interface|hud|system)',stem):return 0
+ if re.search(r'(?:^|[_ -])(?:intro(?:duction)?|prologue|opening|tutorial|start|beginning|chapter[_ -]?0+|day[_ -]?0*1)(?:$|[_ -])',stem) or stem in ('script','map001'):return 1
+ return 2
+
 def role_for(s,hint=''):
  if hint in ('dialogue','choice','menu'):return hint
  plain=TAG.sub('',s).strip()
@@ -184,27 +237,49 @@ class Project:
   if self.installed():
    with (self.target/'zh.jsonl').open('ab') as f:f.write(payload)
  def translate(self,style,terms,stop,update,model=DEFAULT_MODEL):
+  with translating(stop,update):
+   try:return self._translate(style,terms,stop,update,model)
+   except Paused:return '已暂停，已完成的译文已保存'
+ def _translate(self,style,terms,stop,update,model):
   roles={s:role_for(s,self.roles.get(s,'')) for s in self.q}
   fixes={s:compact(s,v) for s,v in self.d.items() if roles.get(s) in UI_STYLES}
   fixes={s:v for s,v in fixes.items() if v!=self.d[s]}
   if fixes and not stop.is_set():
    self.save(fixes);update('已精简菜单和选项',fixes)
-  keys=list(self.q);idx={s:i for i,s in enumerate(keys)}
-  for limit in (10,1):
-   todo=[k for k in keys if k not in self.d];i=0
-   while i<len(todo):
-    if stop.is_set():return '已暂停，译文已保存'
-    part=[todo[i]];role=roles[todo[i]];i+=1
-    while i<len(todo) and len(part)<limit and roles[todo[i]]==role and self.context.get(todo[i])==self.context.get(part[0]) and self.q[part[0]]==self.q[todo[i]] and sum(map(len,part))+len(todo[i])<=620:
-     part.append(todo[i]);i+=1
-    z=idx[part[0]];prev=keys[z-1] if role=="dialogue" and z and roles[keys[z-1]]==role and self.q[keys[z-1]]==self.q[part[0]] else ''
-    if role=='choice':prev=TAG.sub('',self.context.get(part[0],''))[-100:]
-    update('翻译中' if limit>1 else '正在复译未通过校验的条目',None)
-    got=infer(part,UI_STYLES.get(role,style),prev,terms,model)
-    if role in UI_STYLES:got={s:compact(s,v) for s,v in got.items()}
-    if got:self.save(got)
-    update('已保存',got)
-  missing=[s for s in keys if s not in self.d]
+  groups=[[] for _ in PHASES]
+  for k,path in self.q.items():groups[phase(path,roles[k])].append(k)
+  failures=0
+  for stage,keys in zip(PHASES,groups):
+   idx={s:i for i,s in enumerate(keys)}
+   for limit in (10,1):
+    todo=[k for k in keys if k not in self.d];i=0
+    while i<len(todo):
+     if stop.is_set():return '已暂停，译文已保存'
+     part=[todo[i]];role=roles[todo[i]];i+=1
+     while i<len(todo) and len(part)<limit and roles[todo[i]]==role and self.context.get(todo[i])==self.context.get(part[0]) and self.q[part[0]]==self.q[todo[i]] and sum(map(len,part))+len(todo[i])<=620:
+      part.append(todo[i]);i+=1
+     z=idx[part[0]];prev=keys[z-1] if role=="dialogue" and z and roles[keys[z-1]]==role and self.q[keys[z-1]]==self.q[part[0]] else ''
+     if role=='choice':prev=TAG.sub('',self.context.get(part[0],''))[-100:]
+     update(stage+(' · 翻译中' if limit>1 else ' · 复译中'),None)
+     prompt=UI_STYLES.get(role,style)
+     if getattr(self,'language','自动')!='自动':prompt+=' 原文语言为'+self.language+'。'
+     try:
+      got=infer(part,prompt,prev,terms,model)
+      failures=0
+     except subprocess.TimeoutExpired:
+      failures+=1
+      if failures>=4:return '连续推理超时，已自动暂停并保留进度，请检查设备负载后继续'
+      if len(part)>1:
+       i-=len(part);limit=max(1,len(part)//2)
+       update('推理超时，缩小批次后重试',None)
+      elif limit==1 and failures==1:
+       i-=1;update('单条超时，正在重试',None)
+      else:update('单条超时，暂时跳过并保留原文',None)
+      continue
+     if role in UI_STYLES:got={s:compact(s,v) for s,v in got.items()}
+     if got:self.save(got)
+     update('已保存',got)
+  missing=[s for s in self.q if s not in self.d]
   atom(self.path/'review.json',missing)
   return ('有 %d 条需复核，保留原文'%len(missing)) if missing else '翻译已完成'
 

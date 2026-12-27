@@ -56,6 +56,17 @@ def labeled(s,roles,kind):
  if roles is not None and type(s)==str and (kind=='dialogue' or s not in roles):roles[s]=kind
  return s
 
+def wrapped(expr):
+ # Only read literal translation calls, never evaluate game expressions.
+ if '_(' not in expr:return
+ try:tree=ast.parse(expr,mode='eval')
+ except (SyntaxError,ValueError,RecursionError):return
+ for node in ast.walk(tree):
+  if (isinstance(node,ast.Call) and isinstance(node.func,ast.Name)
+      and node.func.id in ('_','__') and node.args and isinstance(node.args[0],ast.Constant)
+      and type(node.args[0].value)==str):
+   yield node.args[0].value
+
 def compiled(raw,tl,roles=None):
  if raw.startswith(b'RENPY RPC2'):
   _,i,n=struct.unpack_from('<III',raw,10);raw=raw[i:i+n]
@@ -70,28 +81,59 @@ def compiled(raw,tl,roles=None):
   if kind=='Show':
    spec=getattr(obj,'imspec',None)
    if spec and len(spec[0])>1 and spec[0][0]=='text':yield literal(spec[0][1])
+  if kind=='SLDisplayable':
+   pos=getattr(obj,'positional',None)
+   display=getattr(getattr(obj,'displayable',None),'__name__','').lower().strip('_')
+   if pos and display in ('text','textbutton','label'):
+    arg=getattr(pos[0],'args',None)
+    expr=arg[0] if arg else pos[0]
+    if isinstance(expr,str):
+     for v in [literal(expr),*wrapped(expr)]:
+      if v:yield labeled(v,roles,'menu') if display!='text' else v
   if kind=='PyExpr' and obj.args and isinstance(obj.args[0],str):
    expr=obj.args[0].strip()
-   if expr.startswith(('_(','__(')):yield literal(expr[expr.index('(')+1:-1])
-   elif expr.startswith(('"',"'")) and ' ' in expr:yield literal(expr)
+   yield from wrapped(expr)
+
 def source(raw,tl,roles=None):
- for s in raw.decode('utf-8-sig').splitlines():
-  s=s.strip()
-  if tl and not s.startswith('old '):continue
-  if re.match(r'^(?:scene|image|play|queue|show |define|default|voice|style|add |sound|music|label|jump|call|use|#|\$|new )',s):continue
-  m=re.match(r'''^(?:[\w.]+\s+){0,5}(?:_\()?(["'](?:\\.|[^"\\])*["'])''',s)
+ for line in raw.decode('utf-8-sig').splitlines():
+  s=line.strip()
+  if not s or s.startswith('#') or (tl and not s.startswith('old ')):continue
+  # Ignore commands by complete token: player and player2 are valid speakers.
+  word=s.split(None,1)[0]
+  if word in ('use','default','define','$','action','showif') and '_(' in s:
+   for token in re.finditer(r"""(?<!\w)_{1,2}\(\s*("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*')\s*\)""",s):
+    yield literal(token[1])
+   continue
+  if word in ('input','size_group','scrollbars','layout','variant','scene' ,'image','play','queue','show','define','default','voice','style','add','sound','music','jump','call','use','new','hide','transform','screen','action','id','at','if','elif','while','key','hotspot','hotbar','imagebutton','button','idle','hover','auto','background','style_prefix','tag','on','timer','xalign','yalign','vbox','hbox','frame','window','fixed','font','color','modal','zorder') or s.startswith('$'):continue
+  ui=word in ('text','textbutton','label','tooltip')
+  if ui or word=='old':
+   def display_value(v):return labeled(v,roles,'menu') if word in ('textbutton','label') else v
+   expr=s[len(word):].strip()
+   m=re.match(r"""^(["'](?:\\.|[^"\\])*["'])""",expr)
+   if m:
+    yield display_value(literal(m[1]))
+   elif '_(' in expr:
+    # Mark only translation literals before the widget's action.
+    values=list(wrapped(expr.split(' action ',1)[0].rstrip(':')))
+    for v in values:yield display_value(v)
+    if not values and not expr.startswith(('"',"'")):
+     m=re.match(r"""^_{1,2}\(\s*(["'](?:\\.|[^"\\])*["'])\s*\)""",expr)
+     if m:yield display_value(literal(m[1]))
+   continue
+  m=re.match(r"""^(?:[\w.]+\s+){0,5}(?:_{1,2}\()?((?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'))""",s)
   if m:
+   if s[m.end():].lstrip().startswith((',', ': {',': (')):continue
    prefix=s[:m.start(1)].strip()
-   if prefix.startswith(('textbutton','button','label ')):kind='menu'
-   elif not prefix and re.match(r'\s*(?:if\b.*?)?:',s[m.end():]):kind='choice'
-   elif prefix.startswith(('old','text','_(')):kind=''
+   if not prefix and re.match(r'\s*(?:if\b.*?)?:',s[m.end():]):kind='choice'
    else:kind='dialogue'
-   value=literal(m[1])
-   yield labeled(value,roles,kind) if kind else value
-def scan(path,notify=lambda x:None,roles=None):
+   yield labeled(literal(m[1]),roles,kind)
+
+def scan(path,notify=lambda x:None,roles=None,lang='auto'):
+ from formats import visible
  p=Path(path);p=p.parent if p.is_file() else p
  game=p/'game' if (p/'game').is_dir() else p
  if game.name.lower()!='game' or not game.is_dir():raise ValueError('请选择 Ren’Py 游戏目录、game 文件夹或游戏 exe。')
+ from core import phase
  found={};errors=[];seen=set()
  def handle(name,raw):
   name=name.replace('\\','/');key=name.lower().removesuffix('c')
@@ -100,9 +142,10 @@ def scan(path,notify=lambda x:None,roles=None):
   try:
    lines=compiled(raw,tl,roles) if name.lower().endswith('c') else source(raw,tl,roles)
    for s in lines:
-    if type(s)!=str or len(s)>1300 or not re.search('[a-zA-Z]{2}',re.sub(r'\{.*?\}|\[.*?\]','',s)):continue
+    if not visible(s,lang) or (len(s)==1 and s.isascii()):continue
     if re.search(r'https?://|\.(?:webm|png|jpg|ttf|otf|ogg|mp3|webp|rpyc?)\b|^[_a-z0-9]+_[a-z0-9_]+$',s,re.I):continue
-    found.setdefault(s,name)
+    if re.search(r'(?:^| )btn %s$|^\{#file_time\}|^v\[config\.version',s):continue
+    if s not in found or phase(name)<phase(found[s]):found[s]=name
    seen.add(key)
   except Exception as e:errors.append(name+' '+str(e)[:140])
  def rank(s):return ('tl/' in s.lower(),Path(s).stem.lower()!='script',not s.endswith('c'),s)
@@ -118,7 +161,7 @@ def scan(path,notify=lambda x:None,roles=None):
   try:
    for name,raw in archive(x):handle(name,raw)
   except Exception as e:errors.append(x.name+' '+str(e)[:140])
- return game,dict(sorted(found.items(),key=lambda kv:rank(kv[1]))),errors
+ return game,dict(sorted(found.items(),key=lambda kv:(phase(kv[1]),rank(kv[1])))),errors
 if __name__=='__main__':
  import sys
  for name in sys.argv[1:]:

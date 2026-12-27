@@ -20,10 +20,19 @@ def detect(path):
     if g.name.lower()=='game' and (any(g.glob('*.rp[ya]*')) or (g.parent/'renpy').is_dir()):return 'Ren’Py',g
     raise ValueError('无法识别游戏。请选游戏主程序、根目录、Unity 的 _Data 或 RPG Maker 的 www 目录。')
 
-def visible(s):
+LANGUAGES={'自动':'auto','日语':'ja','韩语':'ko','俄语':'ru','英语':'en','法语':'fr','德语':'de','西班牙语':'es','葡萄牙语':'pt','意大利语':'it'}
+ALIASES={'japanese':'ja','korean':'ko','russian':'ru','english':'en','french':'fr','german':'de','spanish':'es','portuguese':'pt','italian':'it','chinese':'zh','jp':'ja','kr':'ko','eng':'en','日本語':'ja','한국어':'ko','русский':'ru'}
+def locale(key):
+ k=str(key).lower().strip().replace('_','-').split('-')[0]
+ return ALIASES.get(k,k if k in set(LANGUAGES.values())|{'zh'} else '')
+def match_locale(key,lang):
+ k=locale(key)
+ return k and k!='zh' and k in LANGUAGES.values() and lang in ('auto',k)
+def visible(s,lang='auto'):
     if not isinstance(s,str) or not 0<len(s)<=1300:return False
     x=re.sub(r'<[^>]+>|\{[^{}]*\}|\\[a-z]+\[\d+\]|\[[^\]]+\]','',s,flags=re.I)
     if re.search(r'[\x00-\x08\ud800-\udfff]|https?://|^(?:Assets/|[A-Za-z]:\\)|\.(?:png|wav|jpg|prefab|asset|ogg|dll)$',s,re.I):return False
+    if lang=='ja' and re.search('[一-鿿]',x):return True
     return bool(re.search('[A-Za-z\u3040-\u30ff\uac00-\ud7af\u00c0-\u024f\u0400-\u04ff]',x))
 
 def edit(obj,key,put,role=''):
@@ -80,11 +89,12 @@ def unity_role(name):
     if re.search(r'menu|button|settings|(?:^|[_. -])ui(?:$|[_. -])',name,re.I):return 'menu'
     return ''
 
-def structured(s,name,put):
+def structured(s,name,put,lang='auto'):
+    if locale(name) and not match_locale(name,lang):return s
     # Only translate known display fields. Do not rewrite IDs, paths, flags or code.
     norm=re.sub('[^a-z]','',name.lower())
     if norm.startswith(('credits','donor','supporters')):return s
-    loc=bool(re.search('locali[sz]|translation|dialog|language|english|strings|subtitles|i18n',norm)) or norm in ('en','enus','eng')
+    loc=bool(re.search('locali[sz]|translation|dialog|language|english|strings|subtitles|i18n',norm)) or bool(match_locale(name,lang))
     if s.lstrip().startswith(('{','[')):
         try:doc=json.loads(s)
         except ValueError:return s
@@ -92,15 +102,16 @@ def structured(s,name,put):
             if depth>65:return
             if isinstance(obj,(list,dict)):
                 for k in range(len(obj)) if isinstance(obj,list) else obj:
+                    if locale(k) and not match_locale(k,lang):continue
                     if isinstance(obj[k],(dict,list)):walk(obj[k],depth+1)
-                    elif str(k).lower() in ('text','m_text','message','subtitle','caption','description','dialogue','dialog','english','en','en-us','localizedstring','displayname','line','m_localized') or (loc and depth==0 and str(k).lower() not in ['id','key','name','version','locale','language','path','type','code']):edit(obj,k,put,unity_role(str(k)) or unity_role(name))
+                    elif match_locale(k,lang) or str(k).lower() in ('text','m_text','message','subtitle','caption','description','dialogue','dialog','english','en','en-us','localizedstring','displayname','line','m_localized') or (loc and depth==0 and str(k).lower() not in ['id','key','name','version','locale','language','path','type','code']):edit(obj,k,put,unity_role(str(k)) or unity_role(name))
         walk(doc)
         return json.dumps(doc,ensure_ascii=False,separators=(',',':'))
     if '\n' in s and any(c in s.splitlines()[0] for c in ',;\t'):
         header=s.splitlines()[0]
         delim=max(',;\t',key=header.count)
         rows=list(csv.reader(io.StringIO(s),delimiter=delim))
-        cols=[i for i,k in enumerate(rows[0]) if k.strip().lower() in ('english','en','en-us','en_us','text','dialogue','message','subtitle','description','source')]
+        cols=[i for i,k in enumerate(rows[0]) if match_locale(k,lang) or k.strip().lower() in ('text','dialogue','message','subtitle','description','source')]
         if not cols:return s
         for row in rows[1:]:
             for col in cols:edit(row,col,put,unity_role(rows[0][col]) or unity_role(name))
